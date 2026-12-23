@@ -1,20 +1,25 @@
-use axum::{routing::get, Router, extract::Path, http::StatusCode, response::Redirect, response::Html};
+use std::sync::Arc;
+use axum::{routing::get, Router};
+use axum::http::{StatusCode, HeaderMap};
+use axum::response::{Redirect, Html};
+use axum::extract::{Path, State};
 use tower_service::Service;
 use worker::*;
 
-fn router() -> Router {
+fn router(env: Env) -> Router {
     Router::new()
     .route("/", get(root))
     .route("/r/{name}", get(redirect))
+    .with_state(Arc::new(env))
 }
 
 #[event(fetch)]
 async fn fetch(
     req: HttpRequest,
-    _env: Env,
+    env: Env,
     _ctx: Context,
 ) -> Result<axum::http::Response<axum::body::Body>> {
-    Ok(router().call(req).await?)
+    Ok(router(env).call(req).await?)
 }
 
 fn destination(name: &str) -> Option<&'static str> {
@@ -30,8 +35,27 @@ pub async fn root() -> Html<&'static str> {
     Html(include_str!("../public/index.html"))
 }
 
-pub async fn redirect(Path(name): Path<String>) -> std::result::Result<Redirect, StatusCode> {
-    destination(&name).map(Redirect::temporary).ok_or(StatusCode::NOT_FOUND)
+#[worker::send]
+pub async fn redirect(
+    State(env): State<Arc<Env>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> std::result::Result<Redirect, StatusCode> {
+    let url = destination(&name).ok_or(StatusCode::NOT_FOUND)?;
+
+    let country = headers
+        .get("cf-ipcountry")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("XX");
+
+    let db = env.d1("DB").map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let stmt = db
+        .prepare("INSERT INTO clicks (link, visitor_id, country) VALUES (?1, ?2, ?3)")
+        .bind(&[name.into(), "anon".into(), country.into()])
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let _ = stmt.run().await; // se a contagem falhar, o visitante ainda é redirecionado
+
+    Ok(Redirect::temporary(url))
 }
 
 #[cfg(test)]
