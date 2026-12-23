@@ -33,6 +33,9 @@ fn destination(name: &str) -> Option<&'static str> {
 }
 
 fn visitor_id(ip: &str, ua: &str, salt: &str) -> String {
+    if salt.is_empty() {
+        return "unknown".to_string();
+    }
     let mut hasher = Sha256::new();
     hasher.update(salt.as_bytes());
     hasher.update(b"|");
@@ -120,5 +123,10 @@ mod tests {
     #[test]
     fn ip_is_not_in_output() {
         assert!(!visitor_id("1.2.3.4", "ua", "s").contains("1.2.3.4"));
+    }
+
+    #[test]
+    fn empty_salt_is_unknown() {
+        assert_eq!(visitor_id("1.2.3.4", "ua", ""), "unknown");
     }
 }
