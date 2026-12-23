@@ -9,3 +9,8 @@ command = "cargo install -q \"worker-build@^0.9\" && worker-build --release"
 binding = "DB"
 database_name = "site-db"
 database_id = "6b7f5e44-09c4-4de2-9010-d1fe516da09c"
+
+[observability.logs]
+enabled = true
+invocation_logs = true
+persist = true

@@ -80,7 +80,9 @@ pub async fn redirect(
         .prepare("INSERT INTO clicks (link, visitor_id, country) VALUES (?1, ?2, ?3)")
         .bind(&[name.into(), visitor.into(), country.into()])
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let _ = stmt.run().await; // se a contagem falhar, o visitante ainda é redirecionado
+    if let Err(e) = stmt.run().await {
+        console_error!("falha ao gravar clique: {e}");
+    }
 
     Ok(Redirect::temporary(url))
 }
