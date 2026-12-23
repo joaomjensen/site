@@ -12,5 +12,10 @@ database_id = "6b7f5e44-09c4-4de2-9010-d1fe516da09c"
 
 [observability.logs]
 enabled = true
-invocation_logs = true
+# Desativado de propósito: os logs de invocação da Cloudflare gravam os
+# cabeçalhos completos da requisição (inclusive o IP do visitante) e a
+# localização aproximada. O site só guarda país e um hash anônimo, então
+# manter isto ligado contradiz a política de privacidade do README.
+# Os erros que eu mesmo registro com console_error! continuam sendo logados.
+invocation_logs = false
 persist = true
