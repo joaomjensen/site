@@ -3,14 +3,15 @@ use axum::{routing::get, Router};
 use axum::http::{StatusCode, HeaderMap};
 use axum::response::{Redirect, Html};
 use axum::extract::{Path, State};
+use sha2::{Digest, Sha256};
 use tower_service::Service;
 use worker::*;
 
 fn router(env: Env) -> Router {
     Router::new()
-    .route("/", get(root))
-    .route("/r/{name}", get(redirect))
-    .with_state(Arc::new(env))
+        .route("/", get(root))
+        .route("/r/{name}", get(redirect))
+        .with_state(Arc::new(env))
 }
 
 #[event(fetch)]
@@ -31,6 +32,20 @@ fn destination(name: &str) -> Option<&'static str> {
     }
 }
 
+fn visitor_id(ip: &str, ua: &str, salt: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(salt.as_bytes());
+    hasher.update(b"|");
+    hasher.update(ip.as_bytes());
+    hasher.update(b"|");
+    hasher.update(ua.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn header<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
+    headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("")
+}
+
 pub async fn root() -> Html<&'static str> {
     Html(include_str!("../public/index.html"))
 }
@@ -43,15 +58,24 @@ pub async fn redirect(
 ) -> std::result::Result<Redirect, StatusCode> {
     let url = destination(&name).ok_or(StatusCode::NOT_FOUND)?;
 
-    let country = headers
-        .get("cf-ipcountry")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("XX");
+    let country = match header(&headers, "cf-ipcountry") {
+        "" => "XX",
+        c => c,
+    };
+    let salt = env
+        .secret("HASH_SALT")
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    let visitor = visitor_id(
+        header(&headers, "cf-connecting-ip"),
+        header(&headers, "user-agent"),
+        &salt,
+    );
 
     let db = env.d1("DB").map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let stmt = db
         .prepare("INSERT INTO clicks (link, visitor_id, country) VALUES (?1, ?2, ?3)")
-        .bind(&[name.into(), "anon".into(), country.into()])
+        .bind(&[name.into(), visitor.into(), country.into()])
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let _ = stmt.run().await; // se a contagem falhar, o visitante ainda é redirecionado
 
@@ -70,5 +94,31 @@ mod tests {
     #[test]
     fn unknown_name_is_none() {
         assert_eq!(destination("notexist"), None);
+    }
+
+    #[test]
+    fn all_social_links_resolve() {
+        assert!(destination("linkedin").is_some());
+        assert!(destination("instagram").is_some());
+    }
+
+    #[test]
+    fn name_is_case_sensitive() {
+        assert_eq!(destination("GitHub"), None);
+    }
+
+    #[test]
+    fn same_input_same_visitor() {
+        assert_eq!(visitor_id("1.2.3.4", "ua", "s"), visitor_id("1.2.3.4", "ua", "s"));
+    }
+
+    #[test]
+    fn different_ip_different_visitor() {
+        assert_ne!(visitor_id("1.2.3.4", "ua", "s"), visitor_id("1.2.3.5", "ua", "s"));
+    }
+
+    #[test]
+    fn ip_is_not_in_output() {
+        assert!(!visitor_id("1.2.3.4", "ua", "s").contains("1.2.3.4"));
     }
 }
