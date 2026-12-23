@@ -1,4 +1,4 @@
-use axum::{routing::get, Router, extract::Path, http::StatusCode, response::Redirect};
+use axum::{routing::get, Router, extract::Path, http::StatusCode, response::Redirect, response::Html};
 use tower_service::Service;
 use worker::*;
 
@@ -26,8 +26,8 @@ fn destination(name: &str) -> Option<&'static str> {
     }
 }
 
-pub async fn root() -> &'static str {
-    "Hello Axum!"
+pub async fn root() -> Html<&'static str> {
+    Html(include_str!("../public/index.html"))
 }
 
 pub async fn redirect(Path(name): Path<String>) -> std::result::Result<Redirect, StatusCode> {
