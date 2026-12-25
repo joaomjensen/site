@@ -24,7 +24,7 @@ Eu conto as visitas à página inicial e os cliques nos links, mas não guardo o
 - o domínio acessado (`joaomjensen.com`);
 - o caminho acessado (`/`, `/r/github`, `/r/linkedin`...);
 - o **país** (cabeçalho `CF-IPCountry` da Cloudflare), quando disponível;
-- um identificador anônimo do visitante: um hash SHA-256 de `salt + IP + user-agent`. O salt é um segredo do servidor, então o hash não pode ser revertido para o IP;
+- um identificador **pseudônimo** do visitante: um hash SHA-256 de `salt + IP + user-agent`. O mesmo IP e navegador geram sempre o mesmo identificador, o que permite reconhecer visitas repetidas. O salt é um segredo do servidor e, sem ele, não é viável descobrir o IP a partir do hash;
 - a data e a hora.
 
 Se o segredo não estiver configurado, o visitante é gravado como `unknown` em vez de um hash fraco, e um erro aparece nos logs.
