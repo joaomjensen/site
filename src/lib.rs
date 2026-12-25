@@ -4,6 +4,7 @@ use axum::response::{Html, Redirect};
 use axum::{routing::get, Router};
 use sha2::{Digest, Sha256};
 use tower_service::Service;
+use worker::wasm_bindgen::JsValue;
 use worker::*;
 
 fn router() -> Router {
@@ -32,28 +33,68 @@ fn visitor_id(ip: &str, ua: &str, salt: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
-async fn write_visit(env: Env, host: String, path: String, visitor: String, country: String) {
-    let db = match env.d1("DB") {
-        Ok(db) => db,
-        Err(e) => {
-            console_error!("failed to get DB: {e}");
-            return;
-        }
-    };
-    let stmt = match db
-        .prepare("INSERT INTO visits (host, path, visitor_id, country) VALUES (?1, ?2, ?3, ?4)")
-        .bind(&[host.into(), path.into(), visitor.into(), country.into()])
-    {
-        Ok(stmt) => stmt,
-        Err(e) => {
-            console_error!("falha ao preparar clique: {e}");
-            return;
-        }
-    };
+/// Trechos (em minúsculas) de user-agents de crawlers, previews de link e scripts.
+const BOT_MARKERS: &[&str] = &[
+    "bot",
+    "crawler",
+    "spider",
+    "slurp",
+    "facebookexternalhit",
+    "facebookcatalog",
+    "meta-externalagent",
+    "whatsapp",
+    "bingpreview",
+    "headlesschrome",
+    "curl/",
+    "wget/",
+    "python-requests",
+    "go-http-client",
+];
 
-    if let Err(e) = stmt.run().await {
-        console_error!("falha ao gravar clique: {e}");
+/// Filtra só os bots que se identificam; user-agent vazio também conta como bot.
+fn is_bot(ua: &str) -> bool {
+    // "Cubot" é uma marca de celular, não um bot
+    let ua = ua.to_ascii_lowercase().replace("cubot", "");
+    ua.trim().is_empty() || BOT_MARKERS.iter().any(|marker| ua.contains(marker))
+}
+
+fn should_record(method: &Method, status: StatusCode, ua: &str) -> bool {
+    method == Method::GET && (status.is_success() || status.is_redirection()) && !is_bot(ua)
+}
+
+struct Visit {
+    host: String,
+    path: String,
+    visitor_id: String,
+    country: Option<String>,
+}
+
+async fn write_visit(env: &Env, visit: Visit) -> Result<()> {
+    // None viraria `undefined`, que o D1 rejeita; por isso o NULL explícito
+    let country = visit.country.map_or(JsValue::NULL, JsValue::from);
+
+    env.d1("DB")?
+        .prepare("INSERT INTO visits (host, path, visitor_id, country) VALUES (?1, ?2, ?3, ?4)")
+        .bind(&[
+            visit.host.into(),
+            visit.path.into(),
+            visit.visitor_id.into(),
+            country,
+        ])?
+        .run()
+        .await?;
+    Ok(())
+}
+
+fn hash_salt(env: &Env) -> String {
+    let salt = env
+        .secret("HASH_SALT")
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    if salt.is_empty() {
+        console_error!("HASH_SALT não configurado: visitante será gravado como \"unknown\"");
     }
+    salt
 }
 
 #[event(fetch)]
@@ -64,30 +105,30 @@ async fn fetch(
 ) -> Result<axum::http::Response<axum::body::Body>> {
     let method = req.method().clone();
     let headers = req.headers().clone();
-    let host = header(&headers, "host").to_string();
-    let country = header(&headers, "cf-ipcountry").to_string();
     let path = req.uri().path().to_string();
 
     let response = router().call(req).await?;
 
-    if method == Method::GET
-        && (response.status().is_success() || response.status().is_redirection())
-    {
-        let salt = env
-            .secret("HASH_SALT")
-            .map(|s| s.to_string())
-            .unwrap_or_default();
-        let visitor = visitor_id(
-            header(&headers, "cf-connecting-ip"),
-            header(&headers, "user-agent"),
-            &salt,
-        );
-        ctx.wait_until(write_visit(env, host, path, visitor, country));
+    let ua = header(&headers, "user-agent");
+    if should_record(&method, response.status(), ua) {
+        let country = header(&headers, "cf-ipcountry");
+        let visit = Visit {
+            host: header(&headers, "host").to_string(),
+            path,
+            visitor_id: visitor_id(header(&headers, "cf-connecting-ip"), ua, &hash_salt(&env)),
+            country: (!country.is_empty()).then(|| country.to_string()),
+        };
+        ctx.wait_until(async move {
+            if let Err(e) = write_visit(&env, visit).await {
+                console_error!("falha ao gravar visita: {e}");
+            }
+        });
     }
 
     Ok(response)
 }
-pub async fn root() -> Html<&'static str> {
+
+async fn root() -> Html<&'static str> {
     Html(include_str!("../public/index.html"))
 }
 
@@ -100,7 +141,7 @@ fn destination(name: &str) -> Option<&'static str> {
     }
 }
 
-pub async fn redirect(Path(name): Path<String>) -> std::result::Result<Redirect, StatusCode> {
+async fn redirect(Path(name): Path<String>) -> std::result::Result<Redirect, StatusCode> {
     let url = destination(&name).ok_or(StatusCode::NOT_FOUND)?;
     Ok(Redirect::temporary(url))
 }
@@ -157,5 +198,44 @@ mod tests {
     #[test]
     fn empty_salt_is_unknown() {
         assert_eq!(visitor_id("1.2.3.4", "ua", ""), "unknown");
+    }
+
+    const BROWSER: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0";
+
+    #[test]
+    fn records_successful_and_redirected_gets() {
+        assert!(should_record(&Method::GET, StatusCode::OK, BROWSER));
+        assert!(should_record(
+            &Method::GET,
+            StatusCode::TEMPORARY_REDIRECT,
+            BROWSER
+        ));
+    }
+
+    #[test]
+    fn does_not_record_other_methods_or_errors() {
+        assert!(!should_record(&Method::HEAD, StatusCode::OK, BROWSER));
+        assert!(!should_record(&Method::GET, StatusCode::NOT_FOUND, BROWSER));
+    }
+
+    #[test]
+    fn does_not_record_bots() {
+        for ua in [
+            "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+            "LinkedInBot/1.0 (compatible; Mozilla/5.0)",
+            "WhatsApp/2.23.20.0",
+            "facebookexternalhit/1.1",
+            "curl/8.5.0",
+            "",
+        ] {
+            assert!(!should_record(&Method::GET, StatusCode::OK, ua), "{ua}");
+        }
+    }
+
+    #[test]
+    fn cubot_phone_is_not_a_bot() {
+        assert!(!is_bot(
+            "Mozilla/5.0 (Linux; Android 13; CUBOT P80) Chrome/120.0 Mobile Safari/537.36"
+        ));
     }
 }

@@ -587,7 +587,6 @@ dependencies = [
  "sha2",
  "tower-service",
  "worker",
- "worker-macros",
 ]
 
 [[package]]
