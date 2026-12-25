@@ -1,6 +1,6 @@
 use std::sync::Arc;
 use axum::{routing::get, Router};
-use axum::http::{StatusCode, HeaderMap};
+use axum::http::{StatusCode, HeaderMap, Method};
 use axum::response::{Redirect, Html};
 use axum::extract::{Path, State};
 use sha2::{Digest, Sha256};
@@ -18,9 +18,21 @@ fn router(env: Env) -> Router {
 async fn fetch(
     req: HttpRequest,
     env: Env,
-    _ctx: Context,
+    ctx: Context,
 ) -> Result<axum::http::Response<axum::body::Body>> {
-    Ok(router(env).call(req).await?)
+    let method = req.method().clone();
+    let headers = req.headers().clone();
+    let host = header(&headers, "host").to_string();
+    let ip = header(&headers, "cf-connecting-ip").to_string();
+    let user_agent = header(&headers, "user-agent").to_string();
+    let country = header(&headers, "cf-ipcountry").to_string();
+    let path = req.uri().path().to_string();
+
+    let response = router(env.clone()).call(req).await?;
+
+    if method == Method::GET && (response.status().is_success() || response.status().is_redirection()) {}
+
+    Ok(response)
 }
 
 fn destination(name: &str) -> Option<&'static str> {
