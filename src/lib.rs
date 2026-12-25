@@ -1,47 +1,22 @@
-use std::sync::Arc;
+use axum::extract::Path;
+use axum::http::{HeaderMap, Method, StatusCode};
+use axum::response::{Html, Redirect};
 use axum::{routing::get, Router};
-use axum::http::{StatusCode, HeaderMap, Method};
-use axum::response::{Redirect, Html};
-use axum::extract::{Path, State};
 use sha2::{Digest, Sha256};
 use tower_service::Service;
 use worker::*;
 
-fn router(env: Env) -> Router {
+fn router() -> Router {
     Router::new()
         .route("/", get(root))
         .route("/r/{name}", get(redirect))
-        .with_state(Arc::new(env))
 }
 
-#[event(fetch)]
-async fn fetch(
-    req: HttpRequest,
-    env: Env,
-    ctx: Context,
-) -> Result<axum::http::Response<axum::body::Body>> {
-    let method = req.method().clone();
-    let headers = req.headers().clone();
-    let host = header(&headers, "host").to_string();
-    let ip = header(&headers, "cf-connecting-ip").to_string();
-    let user_agent = header(&headers, "user-agent").to_string();
-    let country = header(&headers, "cf-ipcountry").to_string();
-    let path = req.uri().path().to_string();
-
-    let response = router(env.clone()).call(req).await?;
-
-    if method == Method::GET && (response.status().is_success() || response.status().is_redirection()) {}
-
-    Ok(response)
-}
-
-fn destination(name: &str) -> Option<&'static str> {
-    match name {
-        "github" => Some("https://github.com/joaomjensen"),
-        "linkedin" => Some("https://www.linkedin.com/in/joaomjensen"),
-        "instagram" => Some("https://www.instagram.com/joaomjensen"),
-        _ => None,
-    }
+fn header<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
 }
 
 fn visitor_id(ip: &str, ua: &str, salt: &str) -> String {
@@ -57,45 +32,76 @@ fn visitor_id(ip: &str, ua: &str, salt: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn header<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
-    headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("")
+async fn write_visit(env: Env, host: String, path: String, visitor: String, country: String) {
+    let db = match env.d1("DB") {
+        Ok(db) => db,
+        Err(e) => {
+            console_error!("failed to get DB: {e}");
+            return;
+        }
+    };
+    let stmt = match db
+        .prepare("INSERT INTO visits (host, path, visitor_id, country) VALUES (?1, ?2, ?3, ?4)")
+        .bind(&[host.into(), path.into(), visitor.into(), country.into()])
+    {
+        Ok(stmt) => stmt,
+        Err(e) => {
+            console_error!("falha ao preparar clique: {e}");
+            return;
+        }
+    };
+
+    if let Err(e) = stmt.run().await {
+        console_error!("falha ao gravar clique: {e}");
+    }
 }
 
+#[event(fetch)]
+async fn fetch(
+    req: HttpRequest,
+    env: Env,
+    ctx: Context,
+) -> Result<axum::http::Response<axum::body::Body>> {
+    let method = req.method().clone();
+    let headers = req.headers().clone();
+    let host = header(&headers, "host").to_string();
+    let country = header(&headers, "cf-ipcountry").to_string();
+    let path = req.uri().path().to_string();
+
+    let response = router().call(req).await?;
+
+    if method == Method::GET
+        && (response.status().is_success() || response.status().is_redirection())
+    {
+        let salt = env
+            .secret("HASH_SALT")
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        let visitor = visitor_id(
+            header(&headers, "cf-connecting-ip"),
+            header(&headers, "user-agent"),
+            &salt,
+        );
+        ctx.wait_until(write_visit(env, host, path, visitor, country));
+    }
+
+    Ok(response)
+}
 pub async fn root() -> Html<&'static str> {
     Html(include_str!("../public/index.html"))
 }
 
-#[worker::send]
-pub async fn redirect(
-    State(env): State<Arc<Env>>,
-    Path(name): Path<String>,
-    headers: HeaderMap,
-) -> std::result::Result<Redirect, StatusCode> {
-    let url = destination(&name).ok_or(StatusCode::NOT_FOUND)?;
-
-    let country = match header(&headers, "cf-ipcountry") {
-        "" => "XX",
-        c => c,
-    };
-    let salt = env
-        .secret("HASH_SALT")
-        .map(|s| s.to_string())
-        .unwrap_or_default();
-    let visitor = visitor_id(
-        header(&headers, "cf-connecting-ip"),
-        header(&headers, "user-agent"),
-        &salt,
-    );
-
-    let db = env.d1("DB").map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let stmt = db
-        .prepare("INSERT INTO clicks (link, visitor_id, country) VALUES (?1, ?2, ?3)")
-        .bind(&[name.into(), visitor.into(), country.into()])
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    if let Err(e) = stmt.run().await {
-        console_error!("falha ao gravar clique: {e}");
+fn destination(name: &str) -> Option<&'static str> {
+    match name {
+        "github" => Some("https://github.com/joaomjensen"),
+        "linkedin" => Some("https://www.linkedin.com/in/joaomjensen"),
+        "instagram" => Some("https://www.instagram.com/joaomjensen"),
+        _ => None,
     }
+}
 
+pub async fn redirect(Path(name): Path<String>) -> std::result::Result<Redirect, StatusCode> {
+    let url = destination(&name).ok_or(StatusCode::NOT_FOUND)?;
     Ok(Redirect::temporary(url))
 }
 
@@ -105,7 +111,10 @@ mod tests {
 
     #[test]
     fn known_name_has_destination() {
-        assert_eq!(destination("github"), Some("https://github.com/joaomjensen"));
+        assert_eq!(
+            destination("github"),
+            Some("https://github.com/joaomjensen")
+        );
     }
 
     #[test]
@@ -126,12 +135,18 @@ mod tests {
 
     #[test]
     fn same_input_same_visitor() {
-        assert_eq!(visitor_id("1.2.3.4", "ua", "s"), visitor_id("1.2.3.4", "ua", "s"));
+        assert_eq!(
+            visitor_id("1.2.3.4", "ua", "s"),
+            visitor_id("1.2.3.4", "ua", "s")
+        );
     }
 
     #[test]
     fn different_ip_different_visitor() {
-        assert_ne!(visitor_id("1.2.3.4", "ua", "s"), visitor_id("1.2.3.5", "ua", "s"));
+        assert_ne!(
+            visitor_id("1.2.3.4", "ua", "s"),
+            visitor_id("1.2.3.5", "ua", "s")
+        );
     }
 
     #[test]
